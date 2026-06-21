@@ -215,7 +215,7 @@ class DiffusionPipeline(ConfigMixin, PushToHubMixin):
             elif isinstance(module, (bool, int, float, str)):
                 # Scalar values (e.g. bool mis-passed as image_encoder from legacy super().__init__) are not
                 # model components — skip library tuple registration. See https://github.com/huggingface/diffusers/issues/6969
-                register_dict = {}
+                register_dict = {name: (None, None)}
             else:
                 library, class_name = _fetch_class_library_tuple(module)
                 register_dict = {name: (library, class_name)}
