@@ -13,11 +13,18 @@
 # limitations under the License.
 
 import gc
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from diffusers.hooks import HookRegistry, ModelHook
+from diffusers.hooks.context_parallel import (
+    ContextParallelGatherHook,
+    ContextParallelSplitHook,
+    EquipartitionSharder,
+)
+from diffusers.models._modeling_parallel import ContextParallelOutput
 from diffusers.training_utils import free_memory
 from diffusers.utils.logging import get_logger
 
@@ -372,3 +379,80 @@ class TestHooks:
             .replace("\n", "")
         )
         assert output == expected_invocation_order_log
+
+class _DummyMesh:
+    def __init__(self, size: int):
+        self._size = size
+
+    def size(self):
+        return self._size
+
+    def get_group(self):
+        return None
+
+
+class _DummyParallelConfig:
+    def __init__(self, mesh_size: int):
+        self._flattened_mesh = _DummyMesh(mesh_size)
+        self.ulysses_anything = False
+        self.ring_anything = False
+
+
+class _DummyCPInput:
+    def __init__(self, split_dim: int, expected_dims: int | None = None, split_output: bool = False):
+        self.split_dim = split_dim
+        self.expected_dims = expected_dims
+        self.split_output = split_output
+
+
+class ContextParallelHooksTests:
+    def setup_method(self):
+        self.parallel_config = _DummyParallelConfig(mesh_size=3)
+        self.hook = ContextParallelSplitHook(metadata={}, parallel_config=self.parallel_config)
+        self.module = DummyModel(in_features=1, hidden_features=1, out_features=1, num_layers=1)
+        self.hook.initialize_hook(self.module)
+
+    def test_prepare_cp_input_pads_hidden_states(self):
+        x = torch.randn(1, 7, 16)
+        cp_input = _DummyCPInput(split_dim=1, expected_dims=3)
+
+        with patch.object(EquipartitionSharder, "shard", side_effect=lambda t, dim, mesh: t):
+            out = self.hook._prepare_cp_input(x, cp_input, name="hidden_states")
+
+        assert out.shape[1] == 9
+        assert self.parallel_config._cp_pad_lengths[1] == 7
+
+    def test_prepare_cp_input_pads_attention_mask_with_zeros(self):
+        mask = torch.ones(1, 7, dtype=torch.long)
+        cp_input = _DummyCPInput(split_dim=1, expected_dims=2)
+
+        with patch.object(EquipartitionSharder, "shard", side_effect=lambda t, dim, mesh: t):
+            out_mask = self.hook._prepare_cp_input(mask, cp_input, name="encoder_hidden_states_mask")
+
+        assert out_mask.shape[1] == 9
+        assert torch.equal(out_mask[:, -2:], torch.zeros(1, 2, dtype=torch.long))
+
+    def test_prepare_cp_input_no_pad_when_divisible(self):
+        x = torch.randn(1, 6, 16)
+        cp_input = _DummyCPInput(split_dim=1, expected_dims=3)
+
+        with patch.object(EquipartitionSharder, "shard", side_effect=lambda t, dim, mesh: t):
+            out = self.hook._prepare_cp_input(x, cp_input, name="hidden_states")
+
+        assert out.shape[1] == 6
+        assert not hasattr(self.parallel_config, "_cp_pad_lengths")
+
+    def test_gather_hook_trims_padded_output(self):
+        self.parallel_config._cp_pad_lengths = {1: 7}
+        gather_hook = ContextParallelGatherHook(
+            metadata=[ContextParallelOutput(gather_dim=1, expected_dims=3)],
+            parallel_config=self.parallel_config,
+        )
+        x = torch.randn(1, 9, 16)
+
+        with patch.object(EquipartitionSharder, "unshard", side_effect=lambda t, dim, mesh: t):
+            out = gather_hook.post_forward(self.module, x)
+
+        assert out.shape[1] == 7
+        assert 1 not in getattr(self.parallel_config, "_cp_pad_lengths", {})
+
