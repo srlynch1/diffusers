@@ -1513,7 +1513,10 @@ class JointAttnProcessor2_0:
             value = torch.cat([value, encoder_hidden_states_value_proj], dim=2)
 
         if attention_mask is not None:
-            attention_mask = attn.prepare_joint_attention_mask(attention_mask, key.shape[2], key.dtype)
+            if encoder_hidden_states is not None:
+                attention_mask = attn.prepare_joint_attention_mask(attention_mask, key.shape[2], key.dtype)
+            else:
+                attention_mask = None
 
         hidden_states = F.scaled_dot_product_attention(
             query, key, value, attn_mask=attention_mask, dropout_p=0.0, is_causal=False
