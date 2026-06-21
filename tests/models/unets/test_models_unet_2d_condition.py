@@ -580,8 +580,7 @@ class TestUNet2DCondition(UNet2DConditionTesterConfig, ModelTesterMixin, UNetTes
         # Check if input and output shapes are the same
         assert output.shape == expected_shape, "Input and output shapes do not match"
 
-    @pytest.mark.skipif(not torch.backends.mps.is_built(), reason="macOS-only conv_in CPU workaround (#6136)")
-    def test_conv_in_cpu_sd21_config_produces_finite_outputs(self):
+    def _make_sd21_cpu_unet(self):
         unet = UNet2DConditionModel(
             block_out_channels=(32, 64),
             layers_per_block=1,
@@ -595,7 +594,24 @@ class TestUNet2DCondition(UNet2DConditionTesterConfig, ModelTesterMixin, UNetTes
             upcast_attention=True,
             use_linear_projection=True,
         )
-        unet = unet.to("cpu", dtype=torch.float16)
+        return unet.to("cpu", dtype=torch.float16)
+
+    @pytest.mark.skipif(not torch.backends.mps.is_built(), reason="macOS-only conv_in CPU instability (#6136)")
+    def test_conv_in_cpu_sd21_root_cause_and_workaround(self):
+        unet = self._make_sd21_cpu_unet()
+        sample = torch.randn(1, 4, 32, 32, device="cpu", dtype=torch.float16)
+
+        raw_output = unet.conv_in(sample)
+        assert not torch.isfinite(raw_output).all() or raw_output.abs().max() > 1e4, (
+            "Expected fp16 conv_in blow-up on macOS CPU for SD2.1-style configs (#6136)"
+        )
+
+        fixed_output = unet._apply_conv_in(sample)
+        assert torch.isfinite(fixed_output).all()
+
+    @pytest.mark.skipif(not torch.backends.mps.is_built(), reason="macOS-only conv_in CPU workaround (#6136)")
+    def test_conv_in_cpu_sd21_config_produces_finite_outputs(self):
+        unet = self._make_sd21_cpu_unet()
         sample = torch.randn(1, 4, 32, 32, device="cpu", dtype=torch.float16)
         output = unet._apply_conv_in(sample)
         assert torch.isfinite(output).all()

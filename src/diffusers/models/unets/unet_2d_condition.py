@@ -976,8 +976,17 @@ class UNet2DConditionModel(
         return encoder_hidden_states
 
     def _apply_conv_in(self, sample: torch.Tensor) -> torch.Tensor:
-        # Workaround for PyTorch numerical instability in conv_in on macOS CPU for SD 2.x models
-        # (https://github.com/huggingface/diffusers/issues/6136). Upcast to float64 for the conv only.
+        """Apply ``conv_in``, with a macOS CPU workaround for SD 2.x NaNs (#6136).
+
+        Root cause: SD 2.x checkpoints set ``upcast_attention=True`` so attention runs in fp32,
+        but ``conv_in`` still executes in the pipeline dtype (often fp16 on Apple Silicon). On
+        macOS CPU, PyTorch's fp16 ``Conv2d`` at this layer can overflow before later blocks run,
+        producing NaN/Inf latents. The failure is isolated to ``conv_in`` (not the full UNet stack):
+        see ``test_conv_in_cpu_sd21_root_cause_and_workaround`` in
+        ``tests/models/unets/test_models_unet_2d_condition.py``.
+
+        Mitigation: run only this convolution in float64, then cast back to ``sample.dtype``.
+        """
         if (
             sample.device.type == "cpu"
             and getattr(self.config, "upcast_attention", False)
