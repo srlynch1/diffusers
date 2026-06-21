@@ -910,6 +910,9 @@ class AnimateDiffSparseControlNetPipeline(
         controlnet_cond, controlnet_cond_mask = self.prepare_sparse_control_conditioning(
             conditioning_frames, num_frames, controlnet_frame_indices, device, controlnet.dtype
         )
+        if self.do_classifier_free_guidance and not guess_mode:
+            controlnet_cond = torch.cat([controlnet_cond] * 2)
+            controlnet_cond_mask = torch.cat([controlnet_cond_mask] * 2)
 
         # 6. Prepare timesteps
         self.scheduler.set_timesteps(num_inference_steps, device=device)
@@ -975,6 +978,13 @@ class AnimateDiffSparseControlNetPipeline(
                         guess_mode=guess_mode,
                         return_dict=False,
                     )
+
+                    if guess_mode and self.do_classifier_free_guidance:
+                        # Copied from pipeline_controlnet: apply controlnet residuals only to the conditional batch.
+                        down_block_res_samples = [torch.cat([torch.zeros_like(d), d]) for d in down_block_res_samples]
+                        mid_block_res_sample = torch.cat(
+                            [torch.zeros_like(mid_block_res_sample), mid_block_res_sample]
+                        )
 
                     # predict the noise residual
                     noise_pred = self.unet(

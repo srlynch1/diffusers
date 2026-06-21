@@ -493,11 +493,10 @@ class AnimateDiffSparseControlNetPipelineFastTests(
         }
         return super().test_encode_prompt_works_in_isolation(extra_required_param_value_dict)
 
-    @unittest.expectedFailure
     def test_conditioning_image_affects_output_with_unrelated_prompt(self):
         """Regression for #9508: conditioning RGB should influence output even when prompt is unrelated.
 
-        Inspired by community verification test (PR #12115). Marked expectedFailure until root cause is fixed.
+        Regression for #9508 after CFG conditioning batch alignment and guess_mode residual parity.
         """
         components = self.get_dummy_components()
         pipe: AnimateDiffSparseControlNetPipeline = self.pipeline_class(**components)
