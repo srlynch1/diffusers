@@ -954,6 +954,16 @@ class StableDiffusionPipeline(
 
         device = self._execution_device
 
+        if (
+            device.type == "cpu"
+            and torch.backends.mps.is_built()
+            and getattr(self.unet.config, "upcast_attention", False)
+        ):
+            logger.warning(
+                "Running Stable Diffusion 2.x on CPU on macOS can produce NaN outputs due to a PyTorch "
+                "numerical instability in `conv_in`. Consider using `pipe.to('mps')` for inference on Apple Silicon."
+            )
+
         # 3. Encode input prompt
         lora_scale = (
             self.cross_attention_kwargs.get("scale", None) if self.cross_attention_kwargs is not None else None

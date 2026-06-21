@@ -975,6 +975,27 @@ class UNet2DConditionModel(
             encoder_hidden_states = (encoder_hidden_states, image_embeds)
         return encoder_hidden_states
 
+    def _apply_conv_in(self, sample: torch.Tensor) -> torch.Tensor:
+        """Apply ``conv_in``, with a macOS CPU workaround for SD 2.x NaNs (#6136).
+
+        Root cause: SD 2.x checkpoints set ``upcast_attention=True`` so attention runs in fp32,
+        but ``conv_in`` still executes in the pipeline dtype (often fp16 on Apple Silicon). On
+        macOS CPU, PyTorch's fp16 ``Conv2d`` at this layer can overflow before later blocks run,
+        producing NaN/Inf latents. The failure is isolated to ``conv_in`` (not the full UNet stack):
+        see ``test_conv_in_cpu_sd21_root_cause_and_workaround`` in
+        ``tests/models/unets/test_models_unet_2d_condition.py``.
+
+        Mitigation: run only this convolution in float64, then cast back to ``sample.dtype``.
+        """
+        if (
+            sample.device.type == "cpu"
+            and getattr(self.config, "upcast_attention", False)
+            and torch.backends.mps.is_built()
+        ):
+            orig_dtype = sample.dtype
+            return self.conv_in(sample.to(torch.float64)).to(orig_dtype)
+        return self.conv_in(sample)
+
     @apply_lora_scale("cross_attention_kwargs")
     def forward(
         self,
@@ -1105,7 +1126,7 @@ class UNet2DConditionModel(
         )
 
         # 2. pre-process
-        sample = self.conv_in(sample)
+        sample = self._apply_conv_in(sample)
 
         # 2.5 GLIGEN position net
         if cross_attention_kwargs is not None and cross_attention_kwargs.get("gligen", None) is not None:
