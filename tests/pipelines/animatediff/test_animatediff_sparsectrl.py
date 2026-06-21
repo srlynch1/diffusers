@@ -492,3 +492,45 @@ class AnimateDiffSparseControlNetPipelineFastTests(
             "do_classifier_free_guidance": self.get_dummy_inputs(device=torch_device).get("guidance_scale", 1.0) > 1.0,
         }
         return super().test_encode_prompt_works_in_isolation(extra_required_param_value_dict)
+
+    @unittest.expectedFailure
+    def test_conditioning_image_affects_output_with_unrelated_prompt(self):
+        """Regression for #9508: conditioning RGB should influence output even when prompt is unrelated.
+
+        Inspired by community verification test (PR #12115). Marked expectedFailure until root cause is fixed.
+        """
+        components = self.get_dummy_components()
+        pipe: AnimateDiffSparseControlNetPipeline = self.pipeline_class(**components)
+        pipe.set_progress_bar_config(disable=None)
+        pipe.to(torch_device)
+
+        video_size = (32, 32)
+        red_frame = Image.new("RGB", video_size, color=(255, 0, 0))
+        black_frame = Image.new("RGB", video_size, color=(0, 0, 0))
+
+        base_inputs = self.get_dummy_inputs(torch_device, num_frames=2)
+        base_inputs.update(
+            {
+                "prompt": "a sky with clouds",
+                "num_inference_steps": 4,
+                "controlnet_frame_indices": [0],
+                "output_type": "pt",
+            }
+        )
+
+        red_inputs = {**base_inputs, "conditioning_frames": [red_frame, red_frame]}
+        black_inputs = {**base_inputs, "conditioning_frames": [black_frame, black_frame]}
+
+        red_output = pipe(**red_inputs).frames[0]
+        black_output = pipe(**black_inputs).frames[0]
+
+        red_mean = to_np(red_output).mean()
+        black_mean = to_np(black_output).mean()
+        diff = abs(red_mean - black_mean)
+
+        self.assertGreater(
+            diff,
+            1e-2,
+            f"Conditioning image should affect output with unrelated prompt (diff={diff:.4f}, "
+            f"red_mean={red_mean:.4f}, black_mean={black_mean:.4f})",
+        )
