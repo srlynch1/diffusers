@@ -633,8 +633,12 @@ class StableDiffusionControlNetXSPipeline(
             image = self.control_image_processor.preprocess(image, height=height, width=width).to(dtype=torch.float32)
             image_list.append(image)
 
-        repeat_by = batch_size if len(image_list) == 1 else num_images_per_prompt
         for index in range(len(image_list)):
+            image_batch_size = image_list[index].shape[0]
+            if image_batch_size == 1:
+                repeat_by = batch_size
+            else:
+                repeat_by = num_images_per_prompt
             image_list[index] = image_list[index].repeat_interleave(repeat_by, dim=0)
             image_list[index] = image_list[index].to(device=device, dtype=dtype)
             if do_classifier_free_guidance:

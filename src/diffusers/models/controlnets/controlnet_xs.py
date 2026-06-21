@@ -1921,10 +1921,14 @@ class UNetMultiControlNetXSModel(ModelMixin, ConfigMixin):
 
         self.ctrl_time_embeddings = []
         self.ctrl_time_embedding_mix = []
-        for controlnet in controlnets:
+        for index, controlnet in enumerate(controlnets):
             self.ctrl_time_embedding_mix.append(controlnet.get("time_embedding_mix"))
             if controlnet.get("ctrl_learn_time_embedding"):
-                self.ctrl_time_embeddings.append(TimestepEmbedding(in_channels=time_embed_input_dim, time_embed_dim=time_embed_dim))
+                ctrl_time_embedding = TimestepEmbedding(
+                    in_channels=time_embed_input_dim, time_embed_dim=time_embed_dim
+                )
+                self.ctrl_time_embeddings.append(ctrl_time_embedding)
+                self.add_module(f"ctrl_time_embedding_{index}", ctrl_time_embedding)
             else:
                 self.ctrl_time_embeddings.append(None)
 
@@ -2194,19 +2198,19 @@ class UNetMultiControlNetXSModel(ModelMixin, ConfigMixin):
         # there might be better ways to encapsulate this.
         t_emb = t_emb.to(dtype=sample.dtype)
 
-        time_embedding_list = []
+        base_temb = self.base_time_embedding(t_emb, timestep_cond)
+        base_temb = base_temb + aug_emb if aug_emb is not None else base_temb
+
+        ctrl_temb_list = []
         for index in range(len(self.ctrl_time_embeddings)):
-            base_temb = self.base_time_embedding(t_emb, timestep_cond)
             temb_module = self.ctrl_time_embeddings[index]
-            temb_module.to(t_emb.device, t_emb.dtype)
             if temb_module is not None and apply_control:
                 ctrl_temb = temb_module(t_emb, timestep_cond)
-                interpolation_param = self.ctrl_time_embedding_mix[index]**0.3
-                temb = ctrl_temb * interpolation_param + base_temb * (1 - interpolation_param)
+                interpolation_param = self.ctrl_time_embedding_mix[index] ** 0.3
+                ctrl_temb = ctrl_temb * interpolation_param + base_temb * (1 - interpolation_param)
             else:
-                temb = base_temb
-            temb = temb + aug_emb if aug_emb is not None else temb
-            time_embedding_list.append(temb)
+                ctrl_temb = base_temb
+            ctrl_temb_list.append(ctrl_temb)
 
 
         # text embeddings
@@ -2220,7 +2224,8 @@ class UNetMultiControlNetXSModel(ModelMixin, ConfigMixin):
             h_base, h_ctrls, residual_hb, residual_hc = down(
                 hidden_states_base=h_base,
                 hidden_states_ctrl=h_ctrls,
-                temb=temb,
+                temb=base_temb,
+                ctrl_temb_list=ctrl_temb_list,
                 encoder_hidden_states=cemb,
                 conditioning_scale=conditioning_scale,
                 cross_attention_kwargs=cross_attention_kwargs,
@@ -2236,7 +2241,8 @@ class UNetMultiControlNetXSModel(ModelMixin, ConfigMixin):
         h_base, h_ctrls = self.mid_block(
             hidden_states_base=h_base,
             hidden_states_ctrl=h_ctrls,
-            temb=temb,
+            temb=base_temb,
+            ctrl_temb_list=ctrl_temb_list,
             encoder_hidden_states=cemb,
             conditioning_scale=conditioning_scale,
             cross_attention_kwargs=cross_attention_kwargs,
@@ -2255,7 +2261,7 @@ class UNetMultiControlNetXSModel(ModelMixin, ConfigMixin):
                 hidden_states=h_base,
                 res_hidden_states_tuple_base=skips_hb,
                 res_hidden_states_tuple_ctrl=skips_hc,
-                temb=temb,
+                temb=base_temb,
                 encoder_hidden_states=cemb,
                 conditioning_scale=conditioning_scale,
                 cross_attention_kwargs=cross_attention_kwargs,
@@ -2527,8 +2533,8 @@ class MultiControlNetXSCrossAttnDownBlock2D(nn.Module):
         base_parts = [self.base_resnets]
         if isinstance(self.base_attentions, nn.ModuleList):  # attentions can be a list of Nones
             base_parts.append(self.base_attentions)
-        if self.base_downsamplers is not None:
-            base_parts.append(self.base_downsamplers)
+        if self.base_downsampler is not None:
+            base_parts.append(self.base_downsampler)
         for part in base_parts:
             for param in part.parameters():
                 param.requires_grad = False
@@ -2539,6 +2545,7 @@ class MultiControlNetXSCrossAttnDownBlock2D(nn.Module):
         temb: Tensor,
         encoder_hidden_states: Optional[Tensor] = None,  # text embedding
         hidden_states_ctrl: Optional[List[Tensor]] = None, # ctrl embedding
+        ctrl_temb_list: Optional[List[Tensor]] = None,
         conditioning_scale: Optional[List[float]] = None,
         attention_mask: Optional[Tensor] = None,
         cross_attention_kwargs: Optional[Dict[str, Any]] = None,
@@ -2596,10 +2603,11 @@ class MultiControlNetXSCrossAttnDownBlock2D(nn.Module):
             if apply_control:
                 for index in range(len(h_ctrl_list)):
                     c_res, c_attn = ctrl_blocks_list[index][layer_index]
+                    ctrl_temb = ctrl_temb_list[index] if ctrl_temb_list is not None else temb
                     if torch.is_grad_enabled() and self.gradient_checkpointing:
-                        h_ctrl_list[index] = self._gradient_checkpointing_func(c_res, h_ctrl_list[index], temb)
+                        h_ctrl_list[index] = self._gradient_checkpointing_func(c_res, h_ctrl_list[index], ctrl_temb)
                     else:
-                        h_ctrl_list[index] = c_res(h_ctrl_list[index], temb)
+                        h_ctrl_list[index] = c_res(h_ctrl_list[index], ctrl_temb)
                     if c_attn is not None:
                         h_ctrl_list[index]  = c_attn(
                             h_ctrl_list[index],
@@ -2665,9 +2673,9 @@ class MultiControlNetXSCrossAttnMidBlock2D(nn.Module):
 
         # Before the midblock application, information is concatted from base to control.
         # Concat doesn't require change in number of channels
-        self.base_to_ctrl = []
-        for i in range(len(ctrl_channels_list)):
-            self.base_to_ctrl.append(make_zero_conv(base_channels, base_channels))
+        self.base_to_ctrl = nn.ModuleList(
+            [make_zero_conv(base_channels, base_channels) for _ in range(len(ctrl_channels_list))]
+        )
 
         self.base_midblock = UNetMidBlock2DCrossAttn(
             transformer_layers_per_block=transformer_layers_per_block,
@@ -2680,7 +2688,7 @@ class MultiControlNetXSCrossAttnMidBlock2D(nn.Module):
             upcast_attention=upcast_attention,
         )
 
-        self.ctrl_midblocks = []
+        ctrl_midblocks = []
         for i in range(len(ctrl_channels_list)):
             ctrl_channels = ctrl_channels_list[i]
             ctrl_max_norm_num_groups = ctrl_max_norm_num_groups_list[i]
@@ -2701,14 +2709,15 @@ class MultiControlNetXSCrossAttnMidBlock2D(nn.Module):
                 upcast_attention=upcast_attention,
             )
 
-            self.ctrl_midblocks.append(ctrl_midblock)
+            ctrl_midblocks.append(ctrl_midblock)
+
+        self.ctrl_midblocks = nn.ModuleList(ctrl_midblocks)
 
         # After the midblock application, information is added from control to base
         # Addition requires change in number of channels
-        self.ctrl_to_base = []
-        for i in range(len(ctrl_channels_list)):
-            ctrl_channels = ctrl_channels_list[i]
-            self.ctrl_to_base.append(make_zero_conv(ctrl_channels, base_channels))
+        self.ctrl_to_base = nn.ModuleList(
+            [make_zero_conv(ctrl_channels_list[i], base_channels) for i in range(len(ctrl_channels_list))]
+        )
 
         self.gradient_checkpointing = False
 
@@ -2787,6 +2796,7 @@ class MultiControlNetXSCrossAttnMidBlock2D(nn.Module):
         encoder_hidden_states: Tensor,
         hidden_states_ctrl: List[Tensor],
         conditioning_scale: List[float],
+        ctrl_temb_list: Optional[List[Tensor]] = None,
         cross_attention_kwargs: Optional[Dict[str, Any]] = None,
         attention_mask: Optional[Tensor] = None,
         encoder_attention_mask: Optional[Tensor] = None,
@@ -2810,15 +2820,15 @@ class MultiControlNetXSCrossAttnMidBlock2D(nn.Module):
 
         if apply_control:
             for i in range(len(h_ctrl_list)):
-                b2c = self.base_to_ctrl[i].to(device="cuda", dtype=h_base.dtype)
-                h_ctrl_list[i] = torch.cat([h_ctrl_list[i], b2c(h_base)], dim=1)
+                h_ctrl_list[i] = torch.cat([h_ctrl_list[i], self.base_to_ctrl[i](h_base)], dim=1)
         h_base = self.base_midblock(h_base, **joint_args)
         if apply_control:
             for i in range(len(h_ctrl_list)):
-                mid = self.ctrl_midblocks[i].to(device="cuda", dtype=h_ctrl_list[i].dtype)
-                h_ctrl_list[i] = mid(h_ctrl_list[i], **joint_args)  # apply ctrl mid block
-                c2b = self.ctrl_to_base[i].to(device="cuda", dtype=h_ctrl_list[i].dtype)
-                h_base = h_base + c2b(h_ctrl_list[i]) * conditioning_scale[i]  # add ctrl -> base
+                ctrl_joint_args = dict(joint_args)
+                if ctrl_temb_list is not None:
+                    ctrl_joint_args["temb"] = ctrl_temb_list[i]
+                h_ctrl_list[i] = self.ctrl_midblocks[i](h_ctrl_list[i], **ctrl_joint_args)  # apply ctrl mid block
+                h_base = h_base + self.ctrl_to_base[i](h_ctrl_list[i]) * conditioning_scale[i]  # add ctrl -> base
 
         return h_base, h_ctrl_list
 
