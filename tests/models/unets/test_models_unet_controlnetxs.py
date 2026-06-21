@@ -16,7 +16,7 @@
 import torch
 from torch import nn
 
-from diffusers import ControlNetXSAdapter, UNet2DConditionModel, UNetControlNetXSModel
+from diffusers import ControlNetXSAdapter, UNet2DConditionModel, UNetControlNetXSModel, UNetMultiControlNetXSModel
 from diffusers.utils.torch_utils import randn_tensor
 
 from ...testing_utils import enable_full_determinism, is_flaky, torch_device
@@ -278,6 +278,50 @@ class TestUNetControlNetXSModel(UNetControlNetXSModelTesterConfig, ModelTesterMi
             output_mix_time = model_mix_time(**inputs).sample
 
         assert output.shape == output_mix_time.shape
+
+
+class TestUNetMultiControlNetXSModel(UNetControlNetXSModelTesterConfig, ModelTesterMixin):
+    @property
+    def model_class(self):
+        return UNetMultiControlNetXSModel
+
+    def get_dummy_unet(self):
+        return UNet2DConditionModel(
+            block_out_channels=(4, 8),
+            layers_per_block=2,
+            sample_size=16,
+            in_channels=4,
+            out_channels=4,
+            down_block_types=("DownBlock2D", "CrossAttnDownBlock2D"),
+            up_block_types=("CrossAttnUpBlock2D", "UpBlock2D"),
+            cross_attention_dim=8,
+            norm_num_groups=4,
+            use_linear_projection=True,
+        )
+
+    def get_dummy_controlnet_from_unet(self, unet, **kwargs):
+        return ControlNetXSAdapter.from_unet(unet, size_ratio=1, conditioning_embedding_out_channels=(2, 2), **kwargs)
+
+    def get_dummy_inputs(self) -> dict:
+        inputs = super().get_dummy_inputs()
+        inputs["controlnet_cond"] = [inputs["controlnet_cond"], inputs["controlnet_cond"]]
+        inputs["conditioning_scale"] = [1.0, 0.5]
+        return inputs
+
+    def test_from_unet_multi_controlnet(self):
+        unet = self.get_dummy_unet()
+        controlnets = [self.get_dummy_controlnet_from_unet(unet) for _ in range(2)]
+        model = UNetMultiControlNetXSModel.from_unet(unet, controlnets)
+        assert model.num_of_controlnets() == 2
+
+    def test_forward_multi_controlnet(self):
+        unet = self.get_dummy_unet()
+        controlnets = [self.get_dummy_controlnet_from_unet(unet) for _ in range(2)]
+        model = UNetMultiControlNetXSModel.from_unet(unet, controlnets).to(torch_device)
+        inputs = self.get_dummy_inputs()
+        with torch.no_grad():
+            output = model(**inputs).sample
+        assert output.shape == (4, 4, 16, 16)
 
 
 class TestUNetControlNetXSModelTraining(UNetControlNetXSModelTesterConfig, TrainingTesterMixin):

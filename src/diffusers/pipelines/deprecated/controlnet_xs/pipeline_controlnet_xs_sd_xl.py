@@ -31,7 +31,13 @@ from diffusers.utils.import_utils import is_invisible_watermark_available
 from ....callbacks import MultiPipelineCallbacks, PipelineCallback
 from ....image_processor import PipelineImageInput, VaeImageProcessor
 from ....loaders import FromSingleFileMixin, StableDiffusionXLLoraLoaderMixin, TextualInversionLoaderMixin
-from ....models import AutoencoderKL, ControlNetXSAdapter, UNet2DConditionModel, UNetControlNetXSModel
+from ....models import (
+    AutoencoderKL,
+    ControlNetXSAdapter,
+    UNet2DConditionModel,
+    UNetControlNetXSModel,
+    UNetMultiControlNetXSModel,
+)
 from ....models.lora import adjust_lora_scale_text_encoder
 from ....schedulers import KarrasDiffusionSchedulers
 from ....utils import (
@@ -182,8 +188,8 @@ class StableDiffusionXLControlNetXSPipeline(
         text_encoder_2: CLIPTextModelWithProjection,
         tokenizer: CLIPTokenizer,
         tokenizer_2: CLIPTokenizer,
-        unet: UNet2DConditionModel | UNetControlNetXSModel,
-        controlnet: ControlNetXSAdapter,
+        unet: UNet2DConditionModel | UNetControlNetXSModel | UNetMultiControlNetXSModel,
+        controlnet: ControlNetXSAdapter | list[ControlNetXSAdapter],
         scheduler: KarrasDiffusionSchedulers,
         force_zeros_for_empty_prompt: bool = True,
         add_watermarker: bool | None = None,
@@ -192,7 +198,10 @@ class StableDiffusionXLControlNetXSPipeline(
         super().__init__()
 
         if isinstance(unet, UNet2DConditionModel):
-            unet = UNetControlNetXSModel.from_unet(unet, controlnet)
+            if isinstance(controlnet, ControlNetXSAdapter):
+                unet = UNetControlNetXSModel.from_unet(unet, controlnet)
+            else:
+                unet = UNetMultiControlNetXSModel.from_unet(unet, controlnet)
 
         self.register_modules(
             vae=vae,
@@ -551,14 +560,30 @@ class StableDiffusionXLControlNetXSPipeline(
         is_compiled = hasattr(F, "scaled_dot_product_attention") and isinstance(
             self.unet, torch._dynamo.eval_frame.OptimizedModule
         )
-        if (
-            isinstance(self.unet, UNetControlNetXSModel)
-            or is_compiled
-            and isinstance(self.unet._orig_mod, UNetControlNetXSModel)
-        ):
+        unet = self.unet._orig_mod if is_compiled else self.unet
+        if isinstance(unet, UNetControlNetXSModel):
             self.check_image(image, prompt, prompt_embeds)
             if not isinstance(controlnet_conditioning_scale, float):
                 raise TypeError("For single controlnet: `controlnet_conditioning_scale` must be type `float`.")
+        elif isinstance(unet, UNetMultiControlNetXSModel):
+            if not isinstance(image, list):
+                raise TypeError("For multiple controlnets: `image` must be type `list`")
+            if len(image) != unet.num_of_controlnets():
+                raise ValueError(
+                    f"For multiple controlnets: `image` must have the same length as the number of controlnets, but got {len(image)} images and {unet.num_of_controlnets()} ControlNets."
+                )
+            for image_ in image:
+                self.check_image(image_, prompt, prompt_embeds)
+            if isinstance(controlnet_conditioning_scale, list):
+                if len(controlnet_conditioning_scale) != unet.num_of_controlnets():
+                    raise ValueError(
+                        "For multiple controlnets: When `controlnet_conditioning_scale` is specified as `list`, it must have"
+                        " the same length as the number of controlnets"
+                    )
+            elif not isinstance(controlnet_conditioning_scale, float):
+                raise TypeError(
+                    "For multiple controlnets: `controlnet_conditioning_scale` must be type `float` or a list of floats."
+                )
         else:
             assert False
 
@@ -638,6 +663,37 @@ class StableDiffusionXLControlNetXSPipeline(
             image = torch.cat([image] * 2)
 
         return image
+
+
+    def prepare_image_list(
+        self,
+        images,
+        width,
+        height,
+        batch_size,
+        num_images_per_prompt,
+        device,
+        dtype,
+        do_classifier_free_guidance=False,
+    ):
+        image_list = []
+        for image in images:
+          image = self.control_image_processor.preprocess(image, height=height, width=width).to(dtype=torch.float32)
+          image_list.append(image)
+        image_batch_size = len(image_list)
+
+        if image_batch_size == 1:
+            repeat_by = batch_size
+        else:
+            # image batch size is the same as prompt batch size
+            repeat_by = num_images_per_prompt
+
+        for index in range(len(image_list)):
+          image_list[index] = image_list[index].repeat_interleave(repeat_by, dim=0)
+          image_list[index] = image_list[index].to(device=device, dtype=dtype)
+          if do_classifier_free_guidance:
+              image_list[index]  = torch.cat([image_list[index] ] * 2)
+        return image_list
 
     # Copied from diffusers.pipelines.stable_diffusion.pipeline_stable_diffusion.StableDiffusionPipeline.prepare_latents
     def prepare_latents(self, batch_size, num_channels_latents, height, width, dtype, device, generator, latents=None):
@@ -957,6 +1013,18 @@ class StableDiffusionXLControlNetXSPipeline(
                 do_classifier_free_guidance=do_classifier_free_guidance,
             )
             height, width = image.shape[-2:]
+        elif isinstance(unet, UNetMultiControlNetXSModel):
+            image = self.prepare_image_list(
+                  images=image,
+                  width=width,
+                  height=height,
+                  batch_size=batch_size * num_images_per_prompt,
+                  num_images_per_prompt=num_images_per_prompt,
+                  device=device,
+                  dtype=unet.dtype,
+                  do_classifier_free_guidance=do_classifier_free_guidance,
+              )
+            height, width = image[0].shape[-2:]
         else:
             assert False
 
@@ -1035,6 +1103,8 @@ class StableDiffusionXLControlNetXSPipeline(
                 # expand the latents if we are doing classifier free guidance
                 latent_model_input = torch.cat([latents] * 2) if do_classifier_free_guidance else latents
                 latent_model_input = self.scheduler.scale_model_input(latent_model_input, t)
+
+                latent_model_input = latent_model_input.to(device="cuda", dtype=self.unet.dtype)
 
                 added_cond_kwargs = {"text_embeds": add_text_embeds, "time_ids": add_time_ids}
 
