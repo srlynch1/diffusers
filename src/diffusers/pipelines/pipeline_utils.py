@@ -212,12 +212,17 @@ class DiffusionPipeline(ConfigMixin, PushToHubMixin):
             # retrieve library
             if module is None or isinstance(module, (tuple, list)) and module[0] is None:
                 register_dict = {name: (None, None)}
+            elif isinstance(module, (bool, int, float, str)):
+                # Scalar values (e.g. bool mis-passed as image_encoder from legacy super().__init__) are not
+                # model components — skip library tuple registration. See https://github.com/huggingface/diffusers/issues/6969
+                register_dict = {}
             else:
                 library, class_name = _fetch_class_library_tuple(module)
                 register_dict = {name: (library, class_name)}
 
             # save model index config
-            self.register_to_config(**register_dict)
+            if register_dict:
+                self.register_to_config(**register_dict)
 
             # set models
             setattr(self, name, module)
@@ -227,7 +232,10 @@ class DiffusionPipeline(ConfigMixin, PushToHubMixin):
             # We need to overwrite the config if name exists in config
             if isinstance(getattr(self.config, name), (tuple, list)):
                 if value is not None and self.config[name][0] is not None:
-                    class_library_tuple = _fetch_class_library_tuple(value)
+                    if isinstance(value, (bool, int, float, str)):
+                        class_library_tuple = (None, None)
+                    else:
+                        class_library_tuple = _fetch_class_library_tuple(value)
                 else:
                     class_library_tuple = (None, None)
 

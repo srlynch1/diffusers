@@ -952,6 +952,12 @@ def _get_load_method(class_obj: object, load_method_name: str, is_dduf: bool) ->
 
 
 def _fetch_class_library_tuple(module):
+    if isinstance(module, (bool, int, float, str)):
+        raise TypeError(
+            f"Expected a model module, but got scalar value of type {type(module).__name__}. "
+            "This can happen when a subclass calls super().__init__() with a mismatched signature."
+        )
+
     # import it here to avoid circular import
     diffusers_module = importlib.import_module(__name__.split(".")[0])
     pipelines = getattr(diffusers_module, "pipelines")
