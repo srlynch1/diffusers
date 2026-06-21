@@ -271,7 +271,7 @@ class FlaxLMSDiscreteScheduler(FlaxSchedulerMixin, ConfigMixin):
             )
 
         step_index = jnp.where(state.timesteps == timestep, jnp.arange(state.timesteps.shape[0]), 0).sum()
-        sigma = state.sigmas[step_index] + 1e-5
+        sigma = state.sigmas[step_index]
 
         # 1. compute predicted original sample (x_0) from sigma-scaled predicted noise
         if self.config.prediction_type == "epsilon":
@@ -291,9 +291,10 @@ class FlaxLMSDiscreteScheduler(FlaxSchedulerMixin, ConfigMixin):
 
         # 3. Compute linear multistep coefficients and the previous sample based on the derivatives path
         effective_order = jnp.minimum(step_index + 1, order)
+        loop_order = jnp.minimum(order, state.derivatives.shape[0])
         prev_sample = jax.lax.fori_loop(
             0,
-            order,
+            loop_order,
             lambda i, val: jnp.where(
                 i < effective_order,
                 val + self.get_lms_coefficient(state, effective_order, step_index, i) * state.derivatives[-(i + 1)],
