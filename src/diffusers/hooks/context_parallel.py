@@ -37,6 +37,29 @@ from .hooks import HookRegistry, ModelHook
 
 logger = get_logger(__name__)  # pylint: disable=invalid-name
 
+def _get_cp_pad_lengths(parallel_config: ContextParallelConfig) -> dict[int, int]:
+    pad_lengths = getattr(parallel_config, "_cp_pad_lengths", None)
+    if pad_lengths is None:
+        pad_lengths = {}
+        parallel_config._cp_pad_lengths = pad_lengths
+    return pad_lengths
+
+
+def _pad_tensor_for_context_parallel(
+    x: torch.Tensor, dim: int, world_size: int, pad_value: float | int = 0.0
+) -> torch.Tensor:
+    seq_len = x.size(dim)
+    if world_size <= 1 or seq_len % world_size == 0:
+        return x
+
+    pad_len = world_size - (seq_len % world_size)
+    pad_width = [0] * (2 * x.dim())
+    pad_idx = x.dim() - 1 - dim
+    pad_width[2 * pad_idx + 1] = pad_len
+    return torch.nn.functional.pad(x, tuple(pad_width), mode="constant", value=pad_value)
+
+
+
 _CONTEXT_PARALLEL_INPUT_HOOK_TEMPLATE = "cp_input---{}"
 _CONTEXT_PARALLEL_OUTPUT_HOOK_TEMPLATE = "cp_output---{}"
 
@@ -156,7 +179,7 @@ class ContextParallelSplitHook(ModelHook):
             # The input_val may be a tensor or list/tuple of tensors. In certain cases, user may specify to shard
             # the output instead of input for a particular layer by setting split_output=True
             if isinstance(input_val, torch.Tensor):
-                input_val = self._prepare_cp_input(input_val, cpm)
+                input_val = self._prepare_cp_input(input_val, cpm, name)
             elif isinstance(input_val, (list, tuple)):
                 if len(input_val) != len(cpm):
                     raise ValueError(
@@ -165,7 +188,7 @@ class ContextParallelSplitHook(ModelHook):
                 sharded_input_val = []
                 for i, x in enumerate(input_val):
                     if torch.is_tensor(x) and not cpm[i].split_output:
-                        x = self._prepare_cp_input(x, cpm[i])
+                        x = self._prepare_cp_input(x, cpm[i], name)
                     sharded_input_val.append(x)
                 input_val = sharded_input_val
             else:
@@ -198,23 +221,32 @@ class ContextParallelSplitHook(ModelHook):
             if index >= len(output):
                 raise ValueError(f"Index {index} out of bounds for output of length {len(output)}.")
             current_output = output[index]
-            current_output = self._prepare_cp_input(current_output, cpm)
+            current_output = self._prepare_cp_input(current_output, cpm, "")
             output[index] = current_output
 
         return output[0] if is_tensor else tuple(output)
 
-    def _prepare_cp_input(self, x: torch.Tensor, cp_input: ContextParallelInput) -> torch.Tensor:
+    def _prepare_cp_input(self, x: torch.Tensor, cp_input: ContextParallelInput, name: str = "") -> torch.Tensor:
         if cp_input.expected_dims is not None and x.dim() != cp_input.expected_dims:
             logger.warning_once(
                 f"Expected input tensor to have {cp_input.expected_dims} dimensions, but got {x.dim()} dimensions, split will not be applied."
             )
             return x
-        else:
-            if self.parallel_config.ulysses_anything or self.parallel_config.ring_anything:
-                return PartitionAnythingSharder.shard_anything(
-                    x, cp_input.split_dim, self.parallel_config._flattened_mesh
-                )
-            return EquipartitionSharder.shard(x, cp_input.split_dim, self.parallel_config._flattened_mesh)
+
+        mesh = self.parallel_config._flattened_mesh
+        dim = cp_input.split_dim
+
+        if self.parallel_config.ulysses_anything or self.parallel_config.ring_anything:
+            return PartitionAnythingSharder.shard_anything(x, dim, mesh)
+
+        world_size = mesh.size()
+        seq_len = x.size(dim)
+        if world_size > 1 and seq_len % world_size != 0:
+            pad_value = 0 if "mask" in name.lower() else 0.0
+            x = _pad_tensor_for_context_parallel(x, dim, world_size, pad_value=pad_value)
+            _get_cp_pad_lengths(self.parallel_config)[dim] = seq_len
+
+        return EquipartitionSharder.shard(x, dim, mesh)
 
 
 class ContextParallelGatherHook(ModelHook):
@@ -236,17 +268,25 @@ class ContextParallelGatherHook(ModelHook):
         if len(output) != len(self.metadata):
             raise ValueError(f"Expected output to have {len(self.metadata)} elements, but got {len(output)}.")
 
+        pad_lengths = getattr(self.parallel_config, "_cp_pad_lengths", None)
+
         for i, cpm in enumerate(self.metadata):
             if cpm is None:
                 continue
             if self.parallel_config.ulysses_anything or self.parallel_config.ring_anything:
-                output[i] = PartitionAnythingSharder.unshard_anything(
+                x = PartitionAnythingSharder.unshard_anything(
                     output[i], cpm.gather_dim, self.parallel_config._flattened_mesh
                 )
             else:
-                output[i] = EquipartitionSharder.unshard(
+                x = EquipartitionSharder.unshard(
                     output[i], cpm.gather_dim, self.parallel_config._flattened_mesh
                 )
+
+            if pad_lengths and cpm.gather_dim in pad_lengths:
+                original_len = pad_lengths.pop(cpm.gather_dim)
+                x = x.narrow(cpm.gather_dim, 0, original_len)
+
+            output[i] = x
 
         return output[0] if is_tensor else tuple(output)
 
