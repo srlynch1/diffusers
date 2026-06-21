@@ -975,6 +975,18 @@ class UNet2DConditionModel(
             encoder_hidden_states = (encoder_hidden_states, image_embeds)
         return encoder_hidden_states
 
+    def _apply_conv_in(self, sample: torch.Tensor) -> torch.Tensor:
+        # Workaround for PyTorch numerical instability in conv_in on macOS CPU for SD 2.x models
+        # (https://github.com/huggingface/diffusers/issues/6136). Upcast to float64 for the conv only.
+        if (
+            sample.device.type == "cpu"
+            and getattr(self.config, "upcast_attention", False)
+            and torch.backends.mps.is_built()
+        ):
+            orig_dtype = sample.dtype
+            return self.conv_in(sample.to(torch.float64)).to(orig_dtype)
+        return self.conv_in(sample)
+
     @apply_lora_scale("cross_attention_kwargs")
     def forward(
         self,
@@ -1105,7 +1117,7 @@ class UNet2DConditionModel(
         )
 
         # 2. pre-process
-        sample = self.conv_in(sample)
+        sample = self._apply_conv_in(sample)
 
         # 2.5 GLIGEN position net
         if cross_attention_kwargs is not None and cross_attention_kwargs.get("gligen", None) is not None:

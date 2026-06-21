@@ -580,6 +580,26 @@ class TestUNet2DCondition(UNet2DConditionTesterConfig, ModelTesterMixin, UNetTes
         # Check if input and output shapes are the same
         assert output.shape == expected_shape, "Input and output shapes do not match"
 
+    @pytest.mark.skipif(not torch.backends.mps.is_built(), reason="macOS-only conv_in CPU workaround (#6136)")
+    def test_conv_in_cpu_sd21_config_produces_finite_outputs(self):
+        unet = UNet2DConditionModel(
+            block_out_channels=(32, 64),
+            layers_per_block=1,
+            sample_size=32,
+            in_channels=4,
+            out_channels=4,
+            down_block_types=("CrossAttnDownBlock2D", "DownBlock2D"),
+            up_block_types=("UpBlock2D", "CrossAttnUpBlock2D"),
+            cross_attention_dim=32,
+            attention_head_dim=8,
+            upcast_attention=True,
+            use_linear_projection=True,
+        )
+        unet = unet.to("cpu", dtype=torch.float16)
+        sample = torch.randn(1, 4, 32, 32, device="cpu", dtype=torch.float16)
+        output = unet._apply_conv_in(sample)
+        assert torch.isfinite(output).all()
+
 
 class TestUNet2DConditionHubLoading(UNet2DConditionTesterConfig):
     """Hub checkpoint loading tests for UNet2DConditionModel."""
